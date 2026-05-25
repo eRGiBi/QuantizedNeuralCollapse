@@ -15,11 +15,13 @@ def get_args():
     parser.add_argument('--task', type=str, default='cv', choices=['nlp', 'cv'])
     parser.add_argument('--dataset', type=str, default='CIFAR10',
                         choices=[
-                            'CIFAR10', 'CIFAR100', 'MNIST', 'wikitext', 'shakespeare_char', 'kar_shakespeare_char', 'tinystories'],
+                            'CIFAR10', 'CIFAR100', 'MNIST', 'wikitext', 'shakespeare_char', 'kar_shakespeare_char',
+                            'tinystories'],
                         help='Dataset to use.')
     parser.add_argument('--model', type=str, default='simple_cnn', choices=[
        "convnexttiny", 'convnextnano', "convnextsmall", "convnextbase", "simple_cnn", 'mobilenet', 'resnet18',
-        'GPT2', 'simplegpt'],help='Model architecture to use.')
+        'GPT2', 'simplegpt', 'tinyllama3',
+    ], help='Model architecture to use.')
     parser.add_argument('--pretrained', default=True, type=lambda x: bool(strtobool(x)))
     parser.add_argument('--precision', type=str, default='float32', choices=['float32', 'float16', 'bfloat16'])
 
