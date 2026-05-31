@@ -64,12 +64,6 @@ def main():
     # [dtype]
     # ctx = nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
 
-    PRECISION_MAP = {
-        "float32": torch.float32,
-        "float16": torch.float16,
-        "bfloat16": torch.bfloat16
-    }
-
     # Default values
     config = {
         "exp_name": "NC_Experiment",
