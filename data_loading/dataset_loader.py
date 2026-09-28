@@ -142,11 +142,11 @@ class DatasetLoader:
                 train_set, val_set, ood_set, num_classes = prepare_tinystories_dataset(
                     block_size=config.get("block_size", 256),
                     max_per_class=int(config.get("max_per_class", 5_000)),
-                    val_fraction=float(config.get("val_fraction", 0.05)),
-                    ood_fraction=float(config.get("ood_fraction", 0.05)),
+                    # val_fraction=float(config.get("val_fraction", 0.05)),
+                    # ood_fraction=float(config.get("ood_fraction", 0.05)),
                     seed=config.get("seed"),
-                    rng=rng,
-                    use_cache=True
+                    # rng=rng,
+                    # use_cache=True
                 )
             case _:
                 raise ValueError(f"Dataset is not supported.")
