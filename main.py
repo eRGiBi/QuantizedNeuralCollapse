@@ -31,6 +31,29 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.distributed import init_process_group, destroy_process_group
 
 
+def _cosine_terminal_scheduler(
+    optimizer: optim.Optimizer,
+    epochs: int,
+    decay_fraction: float,
+    terminal_lr_fraction: float,
+):
+    if epochs <= 0:
+        raise ValueError("epochs must be positive.")
+    if not 0 < decay_fraction <= 1:
+        raise ValueError("--terminal_start_fraction must be in (0, 1].")
+    if not 0 < terminal_lr_fraction <= 1:
+        raise ValueError("--terminal_lr_fraction must be in (0, 1].")
+
+    decay_epochs = max(1, round(epochs * decay_fraction))
+
+    def lr_scale(epoch):
+        progress = min(epoch / decay_epochs, 1.0)
+        cosine_scale = 0.5 * (1 + math.cos(math.pi * progress))
+        return terminal_lr_fraction + (1 - terminal_lr_fraction) * cosine_scale
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_scale)
+
+
 def main():
 
     now = datetime.now().strftime("%m.%d.%Y_%H.%M.%S")
@@ -91,15 +114,15 @@ def main():
             {
                 # "vocab_size": 64,
                 # "num_classes": 64,
-                "n_embd": 192,
-                "n_layer": 8,
-                "n_head": 16,
-                "batch_size": 64,
+                "n_embd": 128,
+                "n_layer": 4,
+                "n_head": 4,
+                "batch_size": 128,
                 "seq_length": 128,
                 "block_size": 128,
                 "epochs": 5,
                 "nc_freq": 1,
-                "max_samples_for_nc": 50_000,  # Limit samples for NC analysis
+                "max_samples_for_nc": 5000,  # Limit samples for NC analysis
                 "min_samples_per_class": 5,  # Minimum samples per token
                 "grad_accumulation_steps": 1,
                 "clip_grad": False,
@@ -133,10 +156,9 @@ def main():
         return sum(p.numel() for p in model.parameters() if p.requires_grad)
     print("Model parameters:", count_parameters(model))
 
-    # model = apply_quantization_config(model, config)
-
     if isinstance(model, tuple):
         model, tokenizer = model
+    model = apply_quantization_config(model, config)
 
     match config.get("criterion", "cross_entropy").lower():
         case 'cross_entropy':
@@ -170,11 +192,18 @@ def main():
             )
     config["optimizer"] = str(optimizer)
 
-    match config.get("scheduler_type", "step"):
+    match config.get("scheduler", "step"):
 
         case 'cosine':
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
                 optimizer, eta_min=config["lr"] / 1000, T_max=config['epochs']
+            )
+        case 'cosine_terminal':
+            scheduler = _cosine_terminal_scheduler(
+                optimizer,
+                epochs=int(config["epochs"]),
+                decay_fraction=float(config["terminal_start_fraction"]),
+                terminal_lr_fraction=float(config["terminal_lr_fraction"]),
             )
         case 'step':
             if config.get("task") == "nlp":

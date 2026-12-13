@@ -554,3 +554,6 @@ linguistic-collapse-master.zip
 /out
 /papers
 nc_analysis.tsx
+scratch/training.py
+/cache
+/Visualizations
