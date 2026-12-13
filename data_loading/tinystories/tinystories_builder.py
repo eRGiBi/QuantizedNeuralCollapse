@@ -596,6 +596,7 @@ so changing any parameter automatically triggers a rebuild on next run.
 from __future__ import annotations
 
 import hashlib
+import random
 from collections import Counter
 from pathlib import Path
 
@@ -603,7 +604,10 @@ import torch
 from datasets import load_dataset
 from torch.utils.data import Dataset, Subset
 
-from data_loading.tinystories.tinystories_char_dataset import TinyStoriesCharDataset
+from data_loading.tinystories.tinystories_char_dataset import (
+    TinyStoriesCharDataset,
+    TinyStoriesNextCharDataset,
+)
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -663,6 +667,63 @@ def prepare_tinystories_dataset(
     return _datasets_from_payload(payload)
 
 
+def prepare_tinystories_next_char_dataset(
+    seed: int,
+    block_size: int = 256,
+    max_per_class: int = 5_000,
+    min_class_count: int = 150,
+    val_fraction: float = 0.05,
+    ood_fraction: float = 0.05,
+    cache_dir: str | Path = _DEFAULT_CACHE_DIR,
+    rebuild: bool = False,
+) -> tuple[Dataset, Dataset, Dataset, int]:
+    """Return cached context-to-next-character datasets.
+
+    The first call downloads and preprocesses TinyStories, then caches the
+    selected contexts and targets. Training targets are exactly class-balanced.
+    Later calls load the cache without rescanning TinyStories.
+    """
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    if (
+        not 0 < val_fraction
+        or not 0 < ood_fraction
+        or val_fraction + ood_fraction >= 1
+    ):
+        raise ValueError(
+            "val_fraction and ood_fraction must be positive and sum to less than 1"
+        )
+    if block_size <= 0 or max_per_class <= 0 or min_class_count <= 0:
+        raise ValueError("block_size, max_per_class, and min_class_count must be positive")
+
+    cache_key = hashlib.md5(
+        (
+            f"next_char_v2|{block_size}|{max_per_class}|{min_class_count}|"
+            f"{seed}|{val_fraction}|{ood_fraction}"
+        ).encode()
+    ).hexdigest()[:12]
+    cache_file = cache_dir / f"tinystories_next_char_{cache_key}.pt"
+
+    if not rebuild and cache_file.exists():
+        print(f"[TinyStories next-char] Loading cached dataset <- {cache_file}")
+        payload = torch.load(cache_file, weights_only=True)
+    else:
+        print("[TinyStories next-char] Building balanced context-target dataset...")
+        payload = _build_next_char_payload(
+            block_size=block_size,
+            max_per_class=max_per_class,
+            min_class_count=min_class_count,
+            val_fraction=val_fraction,
+            ood_fraction=ood_fraction,
+            seed=seed,
+        )
+        torch.save(payload, cache_file)
+        print(f"[TinyStories next-char] Cached -> {cache_file}")
+
+    return _next_char_datasets_from_payload(payload)
+
+
 # ---------------------------------------------------------------------------
 # Cache helpers
 # ---------------------------------------------------------------------------
@@ -695,6 +756,153 @@ def _datasets_from_payload(payload: dict) -> tuple[Dataset, Dataset, Dataset, in
         Subset(val_ds, payload["ood_indices"]),
         int(payload["num_classes"]),
     )
+
+
+def _next_char_datasets_from_payload(
+    payload: dict,
+) -> tuple[Dataset, Dataset, Dataset, int]:
+    train_ds = TinyStoriesNextCharDataset(payload["train_contexts"], payload["train_targets"])
+    val_ds = TinyStoriesNextCharDataset(payload["val_contexts"], payload["val_targets"])
+    ood_ds = TinyStoriesNextCharDataset(payload["ood_contexts"], payload["ood_targets"])
+    return train_ds, val_ds, ood_ds, int(payload["num_classes"])
+
+
+def _build_next_char_payload(
+    block_size: int,
+    max_per_class: int,
+    min_class_count: int,
+    val_fraction: float,
+    ood_fraction: float,
+    seed: int,
+) -> dict:
+    raw = load_dataset("roneneldan/TinyStories")
+    train_split = raw["train"]
+    val_split = raw["validation"]
+
+    char_counts: Counter[str] = Counter()
+    for story in train_split:
+        char_counts.update(story["text"])
+
+    valid_chars = sorted(
+        char for char, count in char_counts.items() if count >= min_class_count
+    )
+    stoi = {char: idx for idx, char in enumerate(valid_chars)}
+    num_classes = len(stoi)
+    if not num_classes:
+        raise ValueError("TinyStories vocabulary is empty after applying min_class_count")
+    print(f"  Vocab: {num_classes} chars retained.")
+
+    train_order = torch.randperm(
+        len(train_split), generator=torch.Generator().manual_seed(seed)
+    )
+    val_order = torch.randperm(
+        len(val_split), generator=torch.Generator().manual_seed(seed + 1)
+    )
+    val_count = max(1, int(len(val_order) * val_fraction))
+    ood_count = max(1, int(len(val_order) * ood_fraction))
+
+    print("  Sampling balanced training examples...")
+    train_contexts, train_targets = _sample_story_windows(
+        train_split, train_order, stoi, block_size, max_per_class,
+        random.Random(seed), require_all_classes=True,
+    )
+    print("  Sampling validation examples...")
+    val_contexts, val_targets = _sample_story_windows(
+        val_split,
+        val_order[:val_count],
+        stoi,
+        block_size,
+        max_per_class,
+        random.Random(seed + 2),
+    )
+    print("  Sampling OOD examples...")
+    ood_contexts, ood_targets = _sample_story_windows(
+        val_split,
+        val_order[val_count:val_count + ood_count],
+        stoi,
+        block_size,
+        max_per_class,
+        random.Random(seed + 3),
+    )
+
+    return {
+        "num_classes": num_classes,
+        "block_size": block_size,
+        "train_contexts": train_contexts,
+        "train_targets": train_targets,
+        "val_contexts": val_contexts,
+        "val_targets": val_targets,
+        "ood_contexts": ood_contexts,
+        "ood_targets": ood_targets,
+    }
+
+
+def _sample_story_windows(
+    split,
+    story_indices: torch.Tensor,
+    stoi: dict[str, int],
+    block_size: int,
+    max_per_class: int,
+    rng: random.Random,
+    require_all_classes: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    num_classes = len(stoi)
+    storage_dtype = torch.uint8 if num_classes <= 256 else torch.int16
+    contexts = torch.empty(
+        (num_classes, max_per_class, block_size), dtype=storage_dtype
+    )
+    counts = [0] * num_classes
+
+    for raw_idx in story_indices:
+        if all(count == max_per_class for count in counts):
+            break
+        text = split[int(raw_idx)]["text"]
+        encoded = [stoi[char] for char in text if char in stoi]
+        if len(encoded) <= block_size:
+            continue
+
+        positions_by_class: dict[int, list[int]] = {}
+        for target_pos in range(block_size, len(encoded)):
+            target_class = encoded[target_pos]
+            if counts[target_class] < max_per_class:
+                positions_by_class.setdefault(target_class, []).append(target_pos)
+
+        for target_class, positions in positions_by_class.items():
+            remaining = max_per_class - counts[target_class]
+            selected = (
+                positions
+                if len(positions) <= remaining
+                else rng.sample(positions, remaining)
+            )
+            for target_pos in selected:
+                start = target_pos - block_size
+                contexts[target_class, counts[target_class]] = torch.tensor(
+                    encoded[start:target_pos], dtype=storage_dtype
+                )
+                counts[target_class] += 1
+
+    present_counts = [count for count in counts if count]
+    if require_all_classes and len(present_counts) != num_classes:
+        missing = [idx for idx, count in enumerate(counts) if not count]
+        raise ValueError(
+            f"TinyStories training split has no context examples for classes {missing}"
+        )
+    if not present_counts:
+        raise ValueError("No context-target examples found in the selected TinyStories split")
+
+    quota = min(present_counts) if require_all_classes else None
+    grouped_contexts = []
+    grouped_targets = []
+    for target_class, count in enumerate(counts):
+        if not count:
+            continue
+        selected_count = quota if quota is not None else count
+        grouped_contexts.append(contexts[target_class, :selected_count])
+        grouped_targets.append(
+            torch.full((selected_count,), target_class, dtype=storage_dtype)
+        )
+
+    return torch.cat(grouped_contexts), torch.cat(grouped_targets)
 
 
 # ---------------------------------------------------------------------------

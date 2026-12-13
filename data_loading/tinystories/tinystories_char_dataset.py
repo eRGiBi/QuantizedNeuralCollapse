@@ -15,3 +15,21 @@ class TinyStoriesCharDataset(Dataset):
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         chunk = self.data[idx: idx + self.block_size + 1]
         return chunk[:-1], chunk[1:]
+
+
+class TinyStoriesNextCharDataset(Dataset):
+    """Fixed-context examples with one next-character target per sample."""
+
+    def __init__(
+        self,
+        contexts: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> None:
+        self.contexts = contexts
+        self.targets = targets
+
+    def __len__(self) -> int:
+        return len(self.targets)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.contexts[idx].long(), self.targets[idx].long()

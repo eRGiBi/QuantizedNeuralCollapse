@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from collapse_analysis.language_collapse_analyzer import LanguageNeuralCollapseAnalyzer
@@ -35,6 +36,7 @@ class LanguageTrainer(BaseModelTrainer):
             attention_mask = None
             # Most of our in-repo char datasets already return next-token labels (y = x shifted by 1)
             labels_already_shifted = True
+            single_target = y.ndim == 1
         else:
             # Dict-style fallback
             x = batch_data["input_ids"]
@@ -42,6 +44,7 @@ class LanguageTrainer(BaseModelTrainer):
             attention_mask = batch_data.get("attention_mask", None)
             # HF-style convention: labels are aligned with inputs, trainer performs the shift.
             labels_already_shifted = False
+            single_target = False
 
         x = x.to(self.device)
         y = y.to(self.device)
@@ -55,6 +58,7 @@ class LanguageTrainer(BaseModelTrainer):
             "labels": y,
             "attention_mask": attention_mask,
             "labels_already_shifted": labels_already_shifted,
+            "single_target": single_target,
         }
 
     def _compute_loss_and_accuracy(self, logits, labels, criterion):
@@ -62,20 +66,37 @@ class LanguageTrainer(BaseModelTrainer):
 
         Supports two label conventions:
         - tuple/list batches (x, y): y is already next-token labels (shifted by 1)
+        - single-target tuple batches: y has one next-character class per context
         - dict batches: labels are aligned with input_ids and must be shifted here
         """
         B, T, C = logits.shape
 
         attention_mask = None
         labels_already_shifted = None
+        single_target = False
 
         if isinstance(labels, dict):
             attention_mask = labels.get("attention_mask", None)
             labels_already_shifted = labels.get("labels_already_shifted", None)
+            single_target = labels.get("single_target", False)
+            collapse_features = labels.get("collapse_features")
             labels = labels.get("labels")
+        else:
+            collapse_features = None
 
         if labels is None:
             return None, 0, 0
+
+        if single_target:
+            target_logits = logits[:, -1, :] if logits.ndim == 3 else logits
+            loss = criterion(target_logits, labels)
+            if self.model.training:
+                loss = loss #+ self._collapse_regularization_loss(
+                   # collapse_features, labels
+               # )
+            predicted = target_logits.argmax(dim=1)
+            correct = predicted.eq(labels).sum().item()
+            return loss, correct, labels.numel()
 
         if labels_already_shifted is None:
             # Default to shifting, unless overridden by config.

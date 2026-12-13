@@ -2,7 +2,7 @@ from os.path import exists
 from typing import Dict
 
 import torch
-from torch.utils.data import random_split, DataLoader, Dataset, Subset
+from torch.utils.data import random_split, DataLoader, Dataset, Sampler, Subset
 import torchvision
 import torchvision.transforms as transforms
 from torchvision.datasets import MNIST, FashionMNIST
@@ -15,10 +15,82 @@ from transformers import AutoTokenizer, TrainingArguments
 from transformers.testing_utils import CaptureLogger
 from transformers.utils import logging
 
-from data_loading.tinystories.tinystories_builder import prepare_tinystories_dataset
+from data_loading.tinystories.tinystories_builder import (
+    prepare_tinystories_dataset,
+    prepare_tinystories_next_char_dataset,
+)
 from data_loading.shake_txt_loader import prepare_text_char_dataset
 from data_loading.shakespeare_char_prepare import prepare_shakespeare_char_dataset
 from data_loading.wikitext import prepare_wikitext_dataset
+
+
+class _ClassBalancedBatchSampler(Sampler[list[int]]):
+    """Yield batches with the same number of examples from every class."""
+
+    def __init__(
+        self,
+        dataset: Dataset,
+        samples_per_class: int,
+        epoch_samples_per_class: int | None = None,
+    ) -> None:
+        targets = getattr(dataset, "targets", None)
+        if targets is None:
+            raise ValueError("Class-balanced batches require a dataset with targets.")
+        if samples_per_class < 2:
+            raise ValueError("samples_per_class must be at least 2.")
+        if (
+            epoch_samples_per_class is not None
+            and epoch_samples_per_class < samples_per_class
+        ):
+            raise ValueError(
+                "epoch_samples_per_class must be at least samples_per_class."
+            )
+
+        targets = torch.as_tensor(targets).reshape(-1).cpu()
+        if len(targets) != len(dataset):
+            raise ValueError("Dataset targets length does not match dataset length.")
+
+        self.class_indices = [
+            (targets == label).nonzero(as_tuple=True)[0].tolist()
+            for label in torch.unique(targets, sorted=True)
+        ]
+        if len(self.class_indices) < 2 or any(
+            len(indices) < samples_per_class for indices in self.class_indices
+        ):
+            raise ValueError(
+                "Each class must have at least samples_per_class examples."
+            )
+        self.samples_per_class = samples_per_class
+        self.epoch_samples_per_class = epoch_samples_per_class
+        self.num_batches = min(
+            min(len(indices), epoch_samples_per_class or len(indices))
+            // samples_per_class
+            for indices in self.class_indices
+        )
+
+    def __iter__(self):
+        class_orders = [
+            [
+                indices[index]
+                for index in torch.randperm(len(indices))[
+                    : self.epoch_samples_per_class
+                ].tolist()
+            ]
+            for indices in self.class_indices
+        ]
+        for batch_index in range(self.num_batches):
+            start = batch_index * self.samples_per_class
+            batch = [
+                index
+                for indices in class_orders
+                for index in indices[start : start + self.samples_per_class]
+            ]
+            order = torch.randperm(len(batch)).tolist()
+            yield [batch[index] for index in order]
+
+    def __len__(self) -> int:
+        return self.num_batches
+
 
 class DatasetLoader:
     """Load datasets based on specified names and configurations."""
@@ -148,19 +220,61 @@ class DatasetLoader:
                     # rng=rng,
                     # use_cache=True
                 )
+            case "TINYSTORIES_NEXT_CHAR":
+                train_set, val_set, ood_set, num_classes = (
+                    prepare_tinystories_next_char_dataset(
+                        block_size=config.get("block_size", 256),
+                        max_per_class=int(config.get("max_per_class", 5_000)),
+                        min_class_count=int(config.get("min_class_count", 150)),
+                        val_fraction=float(config.get("val_fraction", 0.05)),
+                        ood_fraction=float(config.get("ood_fraction", 0.05)),
+                        seed=config.get("seed"),
+                        cache_dir=config.get(
+                            "tinystories_cache_dir", "./data/tinystories/cache"
+                        ),
+                        rebuild=bool(config.get("rebuild_dataset", False)),
+                    )
+                )
             case _:
                 raise ValueError(f"Dataset is not supported.")
 
         batch_size = config["batch_size"]
 
-        train_loader = DataLoader(
-            train_set,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=2,
-            pin_memory=True,
-            persistent_workers=True,
-        )
+        if (
+            config.get("dataset", "").lower() == "tinystories_next_char"
+            and any(
+                float(config.get(weight, 0.0)) > 0
+                for weight in (
+                    "nc_etf_weight",
+                    "nc_within_weight",
+                    "nc_dual_weight",
+                )
+            )
+        ):
+            train_loader = DataLoader(
+                train_set,
+                batch_sampler=_ClassBalancedBatchSampler(
+                    train_set,
+                    int(config.get("nc_samples_per_class", 2)),
+                    (
+                        int(config["nc_epoch_samples_per_class"])
+                        if config.get("nc_epoch_samples_per_class") is not None
+                        else None
+                    ),
+                ),
+                num_workers=2,
+                pin_memory=True,
+                persistent_workers=True,
+            )
+        else:
+            train_loader = DataLoader(
+                train_set,
+                batch_size=batch_size,
+                shuffle=True,
+                num_workers=2,
+                pin_memory=True,
+                persistent_workers=True,
+            )
 
         val_loader = DataLoader(
             val_set,

@@ -196,7 +196,7 @@ class ModelAnalyzer:
 
         for batch in loader:
             inputs, labels = self._unpack_batch(batch)
-            logits = self._forward(inputs)
+            logits = self._select_target_logits(self._forward(inputs), labels)
 
             # ── Sequence model: logits [B, T, C], labels [B, T] ──────────
             if logits.dim() == 3 and labels.dim() == 2:
@@ -303,7 +303,8 @@ class ModelAnalyzer:
 
         for batch in loader:
             inputs, labels = self._unpack_batch(batch)
-            probs = F.softmax(self._forward(inputs), dim=-1)
+            logits = self._select_target_logits(self._forward(inputs), labels)
+            probs = F.softmax(logits, dim=-1)
             conf, preds = probs.max(dim=-1)
 
             if conf.dim() == 2 and labels.dim() == 2:
@@ -359,8 +360,9 @@ class ModelAnalyzer:
         def _msp_scores(loader: DataLoader) -> torch.Tensor:
             scores = []
             for batch in loader:
-                inputs, _ = self._unpack_batch(batch)
-                msp = F.softmax(self._forward(inputs), dim=-1).max(dim=-1).values
+                inputs, labels = self._unpack_batch(batch)
+                logits = self._select_target_logits(self._forward(inputs), labels)
+                msp = F.softmax(logits, dim=-1).max(dim=-1).values
                 if msp.dim() == 2:
                     B, T = msp.shape
                     ign = min(ignore_first_n, max(0, T - 1))
@@ -411,6 +413,7 @@ class ModelAnalyzer:
             inputs, labels = self._unpack_batch(batch)
             self.model.zero_grad()
             logits = self._forward(inputs)
+            logits = self._select_target_logits(logits, labels)
 
             if logits.dim() == 3 and labels.dim() == 2:
                 B, T, C = logits.shape
@@ -1014,6 +1017,12 @@ class ModelAnalyzer:
     def _forward(self, inputs) -> torch.Tensor:
         out = self.model(**inputs) if isinstance(inputs, dict) else self.model(inputs)
         return out if isinstance(out, torch.Tensor) else out[0]
+
+    @staticmethod
+    def _select_target_logits(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        if logits.dim() == 3 and labels.dim() == 1:
+            return logits[:, -1, :]
+        return logits
 
     def _print(self, msg: str):
         print(msg)

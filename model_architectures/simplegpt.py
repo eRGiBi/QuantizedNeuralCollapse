@@ -66,7 +66,7 @@ class SimpleGPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx):
+    def forward_with_features(self, idx):
         b, t = idx.shape
         device = idx.device
 
@@ -94,6 +94,10 @@ class SimpleGPT(nn.Module):
         x = self.ln_f(x)
         logits = self.lm_head(x)
 
+        return logits, x
+
+    def forward(self, idx):
+        logits, _ = self.forward_with_features(idx)
         return logits
 
 

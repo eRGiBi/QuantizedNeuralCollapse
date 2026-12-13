@@ -1,30 +1,25 @@
-import math
 from typing import Dict, Tuple
 import traceback
 
-import numpy as np
 from tqdm import tqdm
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.data import DataLoader, Subset
 
-from collapse_analysis.kernels import kernel_grid, log_kernel, riesz_kernel
 from collapse_analysis.nc_paper_metrics import (
-    distance_norms,
-    interference_grid,
-    mean_norms,
     self_duality_error,
     similarities,
     simplex_etf_error,
-    variability_cdnv
+    variability_cdnv,
+    clf_ncc_agreement,
 )
 
 from training.accumulators import (
-    CovarAccumulator,
     DecAccumulator,
     MeanAccumulator,
-    VarNormAccumulator
+    VarNormAccumulator,
 )
 
 from collapse_analysis.kernels import kernel_stats, log_kernel
@@ -42,6 +37,7 @@ class LanguageNeuralCollapseAnalyzer(BaseNeuralCollapseAnalyzer):
 
         self.max_samples = config["max_samples_for_nc"]
         self.min_samples_per_class = config["min_samples_per_class"]
+        self.nc_seed = int(config.get("seed", 0))
 
         super().__init__(
             config,
@@ -65,8 +61,9 @@ class LanguageNeuralCollapseAnalyzer(BaseNeuralCollapseAnalyzer):
         nc_metrics = {}
 
         try:
+            analysis_loader = self._make_analysis_loader(train_loader)
             embeddings, labels, logits = self._extract_embeddings_and_logits(
-                model, train_loader, self.max_samples
+                model, analysis_loader, self.max_samples
             )
 
             # Filter rare classes
@@ -89,6 +86,7 @@ class LanguageNeuralCollapseAnalyzer(BaseNeuralCollapseAnalyzer):
             nc_metrics.update(nc2_metrics)
 
             # NC3
+            W = None
             try:
                 # For nanoGPT: model.lm_head.weight
                 if hasattr(model, "lm_head"):
@@ -116,8 +114,15 @@ class LanguageNeuralCollapseAnalyzer(BaseNeuralCollapseAnalyzer):
                 nc_metrics.update({"nc3_dual_err": float("nan"), "nc3u_uni_dual": float("nan")})
 
             # NC4
-            nc4_metrics = self.nc4_classifier_agreement_ling(embeddings, labels, logits, M)
-            nc_metrics.update(nc4_metrics)
+            if W is not None:
+                nc4_metrics = self.nc4_classifier_agreement_ling(
+                    embeddings, labels, W, M
+                )
+                nc_metrics.update(nc4_metrics)
+            else:
+                nc_metrics.update(
+                    {"nc4_agree": float("nan"), "nc4_hits": 0, "nc4_misses": 0}
+                )
 
             # NC5 OOD detection
             # nc_metrics["nc5_ood_dev"] = float("nan")
@@ -152,6 +157,48 @@ class LanguageNeuralCollapseAnalyzer(BaseNeuralCollapseAnalyzer):
     #             verbose=False,
     #         )
     #         return stats
+
+    def _make_analysis_loader(self, train_loader):
+        """Select a reproducible, class-stratified subset without model passes."""
+        dataset = train_loader.dataset
+        if not hasattr(dataset, "targets"):
+            return train_loader
+
+        targets = torch.as_tensor(dataset.targets).reshape(-1).long()
+        if targets.ndim != 1 or len(targets) != len(dataset):
+            return train_loader
+
+        generator = torch.Generator().manual_seed(self.nc_seed)
+        order = torch.randperm(len(targets), generator=generator)
+        sorted_targets = targets[order]
+        num_classes = int(targets.max().item()) + 1
+        counts = torch.bincount(targets, minlength=num_classes)
+        present = counts > 0
+        per_class = max(1, self.max_samples // int(present.sum().item()))
+
+        selected = []
+        selected_mask = torch.zeros(len(targets), dtype=torch.bool)
+        for class_index in present.nonzero(as_tuple=True)[0].tolist():
+            class_order = order[sorted_targets == class_index]
+            class_selected = class_order[:per_class]
+            selected.extend(class_selected.tolist())
+            selected_mask[class_selected] = True
+
+        remaining = self.max_samples - len(selected)
+        if remaining > 0:
+            selected.extend(order[~selected_mask[order]][:remaining].tolist())
+
+        print(
+            f"NC analysis: {len(selected)} stratified samples across "
+            f"{int(present.sum().item())} classes (seed={self.nc_seed})"
+        )
+        return DataLoader(
+            Subset(dataset, selected),
+            batch_size=train_loader.batch_size,
+            shuffle=False,
+            num_workers=0,
+            pin_memory=getattr(train_loader, "pin_memory", False),
+        )
 
     def preprocess_logits_for_metrics(self, logits, labels):
         if isinstance(logits, tuple):
@@ -260,6 +307,13 @@ class LanguageNeuralCollapseAnalyzer(BaseNeuralCollapseAnalyzer):
                     else:
                         print("Error: Cannot extract embeddings. Skipping batch.")
                         continue
+
+                single_target = targets.ndim == 1
+                if single_target:
+                    if batch_embeddings.ndim == 3:
+                        batch_embeddings = batch_embeddings[:, -1, :]
+                    if logits.ndim == 3:
+                        logits = logits[:, -1, :]
 
                 # Handle different output shapes
                 # Reshape for sequence models: (batch, seq, dim) -> (batch*seq, dim)
@@ -403,18 +457,16 @@ class LanguageNeuralCollapseAnalyzer(BaseNeuralCollapseAnalyzer):
     def compute_class_means(
             self, embeddings: torch.Tensor, labels: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Compute class means M and global mean mG."""
-        unique_labels = torch.unique(labels)
-        C = len(unique_labels)
-        D = embeddings.shape[1]
-
-        M = torch.zeros(C, D, device=embeddings.device)
-        for i, label in enumerate(unique_labels):
-            mask = labels == label
-            M[i] = embeddings[mask].mean(dim=0)
-
-        mG = M.mean(dim=0)
-        return M, mG
+        """Compute means with the reference repository's MeanAccumulator."""
+        C = int(labels.max().item()) + 1
+        mean_accum = MeanAccumulator(
+            C,
+            embeddings.shape[1],
+            device=embeddings.device,
+            dtype=embeddings.dtype,
+        )
+        mean_accum.accumulate(embeddings, labels)
+        return mean_accum.compute()
 
     def nc1_within_class_variability(
             self,
@@ -422,52 +474,17 @@ class LanguageNeuralCollapseAnalyzer(BaseNeuralCollapseAnalyzer):
             labels: torch.Tensor,
             M: torch.Tensor
     ) -> Dict[str, float]:
-        """NC1: Measure within-class variability collapse.
-
-        V = nc_stats.vars_accum.compute(indices)[0]
-        update_df(df, "cdnv", variability_cdnv(V, M, 2, args.tile_size), iden)
-
-            kernel_grid = class_dist_norm_vars(V_norms, M, dist_exp, tile_size)
-            avg = symm_reduce(kernel_grid, pt.sum)
-            variability_cdnv = avg.item()
-
-        Returns multiple NC1 metrics:
-        - cdnv: Collapse Distance to class means (normalized variance)
-        - pinv: Frobenius norm metric
-        - svd: SVD-based metric
-        """
-        unique_labels = torch.unique(labels)
-        C = len(unique_labels)
-        D = embeddings.shape[1]
-
-        # CDNV: Average squared distance to class mean
-        within_class_var = 0.0
-        total_samples = 0
-
-        for i, label in enumerate(unique_labels):
-            mask = labels == label
-            class_embeddings = embeddings[mask]
-            class_mean = M[i]
-
-            centered = class_embeddings - class_mean
-            within_class_var += (centered ** 2).sum()
-            total_samples += class_embeddings.shape[0]
-
-        cdnv = (within_class_var / (total_samples * D)).item()
-
-        # Between-class variance (for ratio)
-        M_centered = M - M.mean(dim=0)
-        between_class_var = (M_centered ** 2).sum().item() / (C * D)
-
-        # Collapse ratio (within/between)
-        collapse_ratio = cdnv / (between_class_var + 1e-10)
-
-        return {
-            "nc1_cdnv": cdnv,
-            "nc1_quot": collapse_ratio,
-            # "nc1_pinv": cdnv,  # Simplified version
-            # "nc1_svd": cdnv,  # Simplified version
-        }
+        """Compute the linguistic-collapse CDNV with distance exponent two."""
+        var_accum = VarNormAccumulator(
+            M.shape[0],
+            M.shape[1],
+            device=embeddings.device,
+            dtype=embeddings.dtype,
+            M=M,
+        )
+        var_accum.accumulate(embeddings, labels, M)
+        var_norms, _ = var_accum.compute()
+        return {"nc1_cdnv": variability_cdnv(var_norms, M, dist_exp=2)}
 
     def nc2_hyperspherical_uniformity(
             self,
@@ -516,49 +533,11 @@ class LanguageNeuralCollapseAnalyzer(BaseNeuralCollapseAnalyzer):
             M: torch.Tensor,
             mG: torch.Tensor
     ) -> Dict[str, float]:
-        """
-        NC2: Measure hyperspherical uniformity using the Kothapalli (2023)
-        Structure Error logic as a drop-in replacement.
-        """
-        M_centered = M - mG
-        C = M_centered.shape[0]
-        device = M.device
-
-        # --- Kothapalli (2023) Structure Error Logic ---
-        # Compute the Gram Matrix (K, K)
-        # Using .mT (matrix transpose) for PyTorch 2.0+ compatibility
-        struct = M_centered @ M_centered.mT
-
-        # Normalize the entire Gram matrix by its Frobenius norm
-        frob_norm = torch.linalg.matrix_norm(struct)
-        struct = struct / (frob_norm + 1e-8)
-
-        # Apply the "Ideal ETF" shifts
-        # Ideal Off-diagonal in normalized Gram: -1 / (C * sqrt(C - 1))
-        # Ideal Diagonal in normalized Gram: sqrt(C - 1) / C
-        val_off = 1.0 / (C * np.sqrt(C - 1))
-        val_diag = np.sqrt(C - 1) / C
-
-        # We add the off-diagonal constant to the whole matrix
-        # Then subtract the sum of (diag_ideal + off_diag_ideal) from the diagonal
-        # to account for the fact that the diagonal was also shifted by val_off.
-        struct_diff = struct + val_off
-        struct_diff.diagonal().sub_(val_diag + val_off)
-
-        # The ETF error is the Frobenius norm of the difference
-        etf_error = torch.linalg.matrix_norm(struct_diff).item()
-
-        # --- Distance-based metrics
-        # For "nc2g_dist" and "nc2g_log" keys
-        M_normalized = F.normalize(M_centered, p=2, dim=1)
-        pairwise_dists = torch.cdist(M_normalized, M_normalized)
-        triu_idx = torch.triu_indices(C, C, offset=1, device=device)
-        triu_dists = pairwise_dists[triu_idx[0], triu_idx[1]]
-
+        """Compute NC2 and GNC2 using the reference measurement functions."""
         return {
-            "nc2_etf_err": etf_error,  # Kothapalli Structure Error
-            "nc2g_dist": triu_dists.var().item(),  # Distance variance
-            "nc2g_log": torch.log(triu_dists + 1e-8).var().item(),  # Log distance var
+            "nc2_etf_err": simplex_etf_error(M, mG),
+            "nc2g_dist": kernel_stats(M, mG)[1],
+            "nc2g_log": kernel_stats(M, mG, kernel=log_kernel)[1],
         }
 
     def nc3_self_duality(
@@ -603,19 +582,11 @@ class LanguageNeuralCollapseAnalyzer(BaseNeuralCollapseAnalyzer):
         W: (C, D) classifier weight matrix
         M: (C, D) class means
         """
-        # Call the existing self_duality_error which wraps structure_error
         dual_error = self_duality_error(W, M.to(W.dtype), mG.to(W.dtype))
-
-        M_centered = M - mG
-        W_centered = W - W.mean(dim=0)
-        M_norm = F.normalize(M_centered, p=2, dim=1)
-        W_norm = F.normalize(W_centered, p=2, dim=1)
-        cosine_sim = (M_norm * W_norm).sum(dim=1)
-        uniform_dual = cosine_sim.var()
-
+        uniform_dual = similarities(W, M, mG).var().item()
         return {
             "nc3_dual_err": dual_error,
-            "nc3u_uni_dual": uniform_dual.item(),
+            "nc3u_uni_dual": uniform_dual,
         }
 
     def nc4_classifier_agreement(
@@ -642,49 +613,30 @@ class LanguageNeuralCollapseAnalyzer(BaseNeuralCollapseAnalyzer):
             self,
             embeddings: torch.Tensor,
             labels: torch.Tensor,
-            logits: torch.Tensor,
+            W: torch.Tensor,
             M: torch.Tensor,
     ) -> Dict[str, float]:
-        """NC4: Agreement between learned classifier and nearest-class-mean classifier.
-        Computes decisions matching DecAccumulator logic, including FAISS support.
-        """
-        # Linear classifier decisions
-        learned_preds = logits.argmax(dim=-1)
-
-        # Nearest-class center (NCC) decisions
-        use_faiss = False
-        try:
-            from faiss import IndexFlatL2
-            d_vectors = M.shape[1]
-            index = IndexFlatL2(d_vectors)
-            index.add(M.cpu().numpy())
-            use_faiss = True
-        except (ImportError, ModuleNotFoundError):
-            pass
-
-        if use_faiss:
-            _, I = index.search(embeddings.cpu().numpy(), 1)
-            ncm_preds = torch.tensor(I).to(embeddings.device).squeeze()
+        """Compute NC4 with the reference DecAccumulator and classifier weights."""
+        dec_accum = DecAccumulator(
+            M.shape[0],
+            M.shape[1],
+            device=embeddings.device,
+            dtype=embeddings.dtype,
+            M=M,
+            W=W,
+        )
+        dec_accum.create_index(M)
+        if dec_accum.index is None:
+            dec_accum.accumulate(embeddings, labels, W, M)
         else:
-            dots = torch.inner(embeddings, M)  # (B, K)
-            feats = torch.norm(embeddings, dim=-1) ** 2  # (B)
-            centre = torch.norm(M, dim=-1) ** 2  # (K)
-            dists = feats.unsqueeze(1) + centre.unsqueeze(0) - 2 * dots  # (B, K)
-            ncm_preds = dists.argmin(dim=-1)  # (B)
+            dec_accum.accumulate(embeddings, labels, W)
 
-        # Count matches between classifiers
-        matches = (learned_preds == ncm_preds)
-
-        # Calculate hits, misses, and agreement
-        hits = matches.sum().item()
-        total_samples = embeddings.shape[0]
-        misses = total_samples - hits
-        agreement = hits / total_samples
-
+        hits = int(dec_accum.totals.sum().item())
+        total = int(dec_accum.ns_samples.sum().item())
         return {
-            "nc4_agree": agreement,
+            "nc4_agree": clf_ncc_agreement(dec_accum),
             "nc4_hits": hits,
-            "nc4_misses": misses,
+            "nc4_misses": total - hits,
         }
 
 
