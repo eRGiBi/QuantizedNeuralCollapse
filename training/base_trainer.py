@@ -27,7 +27,11 @@ class BaseModelTrainer(ABC):
         self.validation_loader = validation_loader
         self.ood_loader = ood_loader
         self.device = config["device"]
-        self.global_target_dtype = PRECISION_MAP.get(config["precision"], torch.float32)
+        self.global_target_dtype = (
+            torch.float32
+            if config.get("quantization_bits") is not None
+            else PRECISION_MAP.get(config["precision"], torch.float32)
+        )
         self.logger = logger
         self.config = config
 
