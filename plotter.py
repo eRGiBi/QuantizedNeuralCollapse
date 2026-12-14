@@ -1,3 +1,5 @@
+import json
+
 import pandas as pd
 from matplotlib import pyplot as plt
 import seaborn as sns
@@ -134,31 +136,159 @@ def save_training_image(log_data, metrics, output_path):
             print(f"{metric:20s}: No valid values")
 
 
+DEFAULT_COMPARE_METRICS = [
+    "train_loss",
+    "train_accuracy",
+    "val_loss",
+    "val_accuracy",
+    "nc1_cdnv",
+    "nc2_etf_err",
+    "nc2g_log",
+    "nc3_dual_err",
+    "nc4_agree",
+]
+
+
+def _load_log_run(path):
+    """Load one experiment log dir (or metrics.csv path) -> (label, DataFrame)."""
+    path = Path(path)
+    csv_path = path / "metrics.csv" if path.is_dir() else path
+    if not csv_path.exists():
+        raise FileNotFoundError(f"metrics.csv not found: {csv_path}")
+
+    df = pd.read_csv(csv_path)
+    for col in df.columns:
+        if col != "timestamp":
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    quant = "fp32"
+    config_path = csv_path.parent / "config.json"
+    if config_path.exists():
+        try:
+            cfg = json.loads(config_path.read_text())
+            bits = cfg.get("quantization_bits")
+            method = cfg.get("quantization_method")
+            if bits:
+                quant = f"{method or 'simple'}-{bits}bit"
+            elif method == "awq":
+                quant = "awq"
+        except Exception:
+            pass
+
+    return f"{csv_path.parent.name} ({quant})", df
+
+
+def compare_logs(log_dirs, metrics=None, output_path="comparison.png", labels=None):
+    """Overlay metrics.csv curves from several runs and tabulate final values.
+
+    Args:
+        log_dirs: Experiment log dirs (containing metrics.csv) or metrics.csv paths.
+        metrics: Columns to plot/compare (default: DEFAULT_COMPARE_METRICS
+            restricted to columns present in at least one run).
+        output_path: PNG path for the overlay plot; a ``<name>_summary.csv``
+            with the final value of every metric per run is written next to it.
+        labels: Optional per-run legend labels overriding the auto labels
+            (log dir name + quantization from config.json).
+
+    Returns:
+        DataFrame with one row per run and the last valid value per metric,
+        or None if no valid logs were given.
+    """
+    runs = []
+    for i, path in enumerate(log_dirs):
+        try:
+            label, df = _load_log_run(path)
+        except Exception as e:
+            print(f"Skipping {path}: {e}")
+            continue
+        if labels and i < len(labels):
+            label = labels[i]
+        runs.append((label, df))
+
+    if not runs:
+        print("No valid logs to compare.")
+        return None
+
+    available = [m for m in (metrics or DEFAULT_COMPARE_METRICS)
+                 if any(m in df.columns for _, df in runs)]
+    if not available:
+        print("No requested metrics found in any log.")
+        return None
+
+    # Final-value summary (last valid value per metric per run)
+    rows = {}
+    for label, df in runs:
+        row = {"epochs": int(df["epoch"].max()) if "epoch" in df.columns else len(df)}
+        for metric in available:
+            if metric in df.columns:
+                valid = df[metric].dropna()
+                row[metric] = valid.iloc[-1] if not valid.empty else float("nan")
+        rows[label] = row
+    summary = pd.DataFrame(rows).T
+    print("\nFinal values per run:")
+    print(summary.to_string())
+
+    summary_path = str(Path(output_path).with_suffix("")) + "_summary.csv"
+    summary.to_csv(summary_path)
+    print(f"Summary saved to {summary_path}")
+
+    # Overlay plot, one subplot per metric
+    sns.set_style("whitegrid")
+    n_cols = 3
+    n_rows = (len(available) + n_cols - 1) // n_cols
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(18, 5 * n_rows), squeeze=False)
+    axes_flat = axes.flatten()
+
+    for idx, metric in enumerate(available):
+        ax = axes_flat[idx]
+        for label, df in runs:
+            if metric not in df.columns or "epoch" not in df.columns:
+                continue
+            valid = df[["epoch", metric]].dropna()
+            if not valid.empty:
+                ax.plot(valid["epoch"], valid[metric], marker="o",
+                        markersize=4, linewidth=2, label=label)
+        ax.set_title(metric, fontsize=12, fontweight="bold")
+        ax.set_xlabel("Epoch", fontsize=10)
+        ax.set_ylabel("Value", fontsize=10)
+        ax.grid(True, alpha=0.3)
+        if metric == "nc1_cdnv":
+            ax.set_yscale("log")
+
+    for idx in range(len(available), len(axes_flat)):
+        axes_flat[idx].set_visible(False)
+
+    handles, legend_labels = axes_flat[0].get_legend_handles_labels()
+    if handles:
+        fig.legend(handles, legend_labels, loc="upper center",
+                   ncol=min(len(handles), 3), fontsize=11)
+    fig.suptitle("Experiment comparison", fontsize=16)
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    plt.savefig(output_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Comparison plot saved to {output_path}")
+
+    return summary
+
+
 if __name__ == "__main__":
-    import pandas as pd
+    import argparse
 
-    # Define the path
-    file_path = r"C:\Files\Egyetem\QuantizedNeuralCollapse\logs\20260107_013545_exp\metrics.csv"
-    file_path = r"C:\Files\Egyetem\QuantizedNeuralCollapse\logs\20260107_191934_exp\metrics.csv"
+    parser = argparse.ArgumentParser(
+        description="Compare experiment logs: overlay metrics.csv curves and "
+                    "tabulate final values per run."
+    )
+    parser.add_argument("log_dirs", nargs="+",
+                        help="Log dirs or metrics.csv paths, e.g. "
+                             "logs/2026.12.13_23.36.40_exp")
+    parser.add_argument("--metrics", nargs="+", default=None,
+                        help="Metric columns to plot (default: train/val "
+                             "loss+accuracy and NC1/2/3/4 metrics)")
+    parser.add_argument("--labels", nargs="+", default=None,
+                        help="Legend labels, one per log dir")
+    parser.add_argument("--output", default="comparison.png",
+                        help="Output PNG path (a *_summary.csv is written next to it)")
+    args = parser.parse_args()
 
-    # Load the actual data from the CSV file
-    log_data = pd.read_csv(file_path)
-
-
-    metrics = [
-        # "train_loss",
-        # "train_accuracy",
-        # "learning_rate",
-        "nc1_pinv",
-        # "nc1_svd",
-        # "nc1_quot",
-        # "nc1_cdnv",
-        "nc2_etf_err",
-        # "nc2g_dist",
-        # "nc2g_log",
-        "nc3_dual_err",
-        # "nc3u_uni_dual",
-        "nc4_agree",
-        # "nc5_ood_dev",
-    ]
-    save_training_image(log_data, metrics=metrics, output_path = "viz/resnet.png")
+    compare_logs(args.log_dirs, metrics=args.metrics,
+                 output_path=args.output, labels=args.labels)

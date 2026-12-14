@@ -30,6 +30,7 @@ class BaseModelTrainer(ABC):
         self.global_target_dtype = (
             torch.float32
             if config.get("quantization_bits") is not None
+            or config.get("quantization_method") == "awq"
             else PRECISION_MAP.get(config["precision"], torch.float32)
         )
         self.logger = logger
@@ -120,14 +121,14 @@ class BaseModelTrainer(ABC):
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
 
-                # Track unscaled loss for logging
-                running_loss += loss.item()
+                # Track unscaled loss for logging (sample-weighted)
+                running_loss += loss.item() * batch_total
                 correct += batch_correct
                 total += batch_total
 
                 # Update progress bar
                 if progress_bar.n > 0:
-                    current_loss = running_loss / progress_bar.n
+                    current_loss = running_loss / max(1, total)
                     current_acc = 100.0 * correct / total if total > 0 else 0
                     progress_bar.set_postfix(
                         loss=f"{current_loss:.3f}", acc=f"{current_acc:.2f}%"
@@ -143,7 +144,7 @@ class BaseModelTrainer(ABC):
                 optimizer.zero_grad(set_to_none=True)
 
             # Epoch metrics
-            epoch_loss = running_loss / max(1, len(train_loader))
+            epoch_loss = running_loss / max(1, total)
             epoch_acc = 100.0 * correct / total
 
             val_loss = float('nan')
@@ -161,12 +162,12 @@ class BaseModelTrainer(ABC):
                         )
 
                         if v_loss is not None:
-                            val_running_loss += v_loss.item()
+                            val_running_loss += v_loss.item() * v_batch_total
                             val_correct += v_batch_correct
                             val_total += v_batch_total
 
                 if val_total > 0:
-                    val_loss = val_running_loss / max(1, len(val_loader))
+                    val_loss = val_running_loss / val_total
                     val_acc = 100.0 * val_correct / val_total
                     print(f"Validation - Loss: {val_loss:.4f}, Accuracy: {val_acc:.2f}%")
 

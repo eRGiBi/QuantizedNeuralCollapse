@@ -1,3 +1,4 @@
+import copy
 import os
 import time
 import math
@@ -20,7 +21,15 @@ import plotter
 from argparser import get_args
 from experiment_logger import ExperimentLogger
 from general_analysis import ModelAnalyzer
+from quantization.awq import apply_awq
+from quantization.gptq import (
+    apply_gptq_from_hessians,
+    collect_hessians,
+    parse_gptq_variants,
+    save_gptq_variants,
+)
 from quantization.q_controller import apply_quantization_config
+from quantization.variant_saving import save_all_quantization_variants
 from data_loading.dataset_loader import DatasetLoader
 from model_architectures.model_constructor import ModelConstructor
 from train_utils import set_seed, enable_full_determinism
@@ -29,6 +38,15 @@ from training.vision_trainer import VisionTrainer
 
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.distributed import init_process_group, destroy_process_group
+
+
+def _extract_model_input(batch):
+    """Return the tensor fed to the model from a CV/NLP batch (for AWQ calibration)."""
+    if isinstance(batch, (tuple, list)):
+        return batch[0]
+    if isinstance(batch, dict):
+        return batch.get("input_ids", batch.get("x"))
+    return batch
 
 
 def _cosine_terminal_scheduler(
@@ -158,7 +176,15 @@ def main():
 
     if isinstance(model, tuple):
         model, tokenizer = model
-    model = apply_quantization_config(model, config)
+    is_awq = config.get("quantization_method") == "awq"
+    is_gptq = config.get("quantization_method") == "gptq"
+    if is_awq and config.get("awq_mode", "qat") == "qat":
+        model = apply_awq(
+            model, train_loader, config, extract_input=_extract_model_input
+        )
+    else:
+        # Simple QAT, precision casting, or AWQ-PTQ (deferred until after training).
+        model = apply_quantization_config(model, config)
 
     match config.get("criterion", "cross_entropy").lower():
         case 'cross_entropy':
@@ -192,7 +218,8 @@ def main():
             )
     config["optimizer"] = str(optimizer)
 
-    match config.get("scheduler", "step"):
+    scheduler = None
+    match config.get("scheduler") or "step":
 
         case 'cosine':
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -245,6 +272,56 @@ def main():
     trained_model = trainer.train(
         criterion, optimizer, config["scheduler"]
     )
+
+    # Pristine (pre-PTQ) copy for post-training variant saving.
+    pristine_model = None
+    if config.get("save") and (
+        config.get("save_all_quantizations")
+        or (is_gptq and config.get("save_gptq_variants"))
+    ):
+        pristine_model = copy.deepcopy(trained_model)
+    gptq_hessians = None
+
+    if is_awq and config.get("awq_mode", "qat") == "ptq":
+        trained_model = apply_awq(
+            trained_model, train_loader, config, extract_input=_extract_model_input
+        )
+
+    if is_gptq:
+        # GPTQ is post-training: calibrate Hessians on the trained model,
+        # optionally save the original + variants, then quantize in place.
+        gptq_hessians = collect_hessians(
+            trained_model, train_loader, config, extract_input=_extract_model_input
+        )
+        trained_model = apply_gptq_from_hessians(
+            trained_model,
+            gptq_hessians,
+            config.get("quantization_bits") or 4,
+            group_size=int(config.get("gptq_group_size", 128)),
+            act_order=bool(config.get("gptq_act_order", True)),
+        )
+        if (
+            pristine_model is not None
+            and config.get("save_gptq_variants")
+            and not config.get("save_all_quantizations")
+        ):
+            save_gptq_variants(
+                pristine_model,
+                gptq_hessians,
+                logger.exp_dir / "gptq_variants",
+                parse_gptq_variants(config.get("gptq_variants", "4:128,4:-1,8:128,8:-1")),
+                act_order=bool(config.get("gptq_act_order", True)),
+            )
+
+    if pristine_model is not None and config.get("save_all_quantizations"):
+        save_all_quantization_variants(
+            pristine_model,
+            train_loader,
+            config,
+            logger.exp_dir / "quantized_variants",
+            extract_input=_extract_model_input,
+            hessians=gptq_hessians,
+        )
 
     if config["save"]:
         for key, item in config.items():

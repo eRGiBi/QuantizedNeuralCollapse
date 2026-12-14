@@ -38,11 +38,22 @@ def _quantize_module_input(module, inputs, bits):
 
 
 def apply_quantization_config(model, config):
-    """Move a model to its configured device and optionally enable fake-quant QAT."""
+    """Move a model to its configured device and optionally enable fake-quant QAT.
+
+    With ``quantization_method="awq"`` or ``"gptq"`` this only moves the
+    model: both need calibration data, so use ``quantization.awq.apply_awq``
+    or ``quantization.gptq.apply_gptq`` instead.
+    """
+    method = config.get("quantization_method")
+    if method is not None and method not in ("simple", "awq", "gptq"):
+        raise ValueError("quantization_method must be 'simple', 'awq', or 'gptq'.")
+    if method in ("awq", "gptq"):
+        return model.to(config["device"])
+
     bits = config.get("quantization_bits")
     if bits is not None:
-        if bits not in (8, 16):
-            raise ValueError("quantization_bits must be 8 or 16.")
+        if bits not in (4, 8, 16):
+            raise ValueError("quantization_bits must be 4, 8, or 16.")
 
         model = model.to(device=config["device"])
         weight_quantized_layers = (
