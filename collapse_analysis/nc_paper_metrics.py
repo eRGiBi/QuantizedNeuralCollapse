@@ -169,12 +169,12 @@ def structure_error(A: Tensor, B: Tensor) -> float:
     (K, _) = A.shape
 
     struct = B.to(A.device) @ A.mT  # (K,K)
-    struct /= la.matrix_norm(struct)
+    struct /= la.matrix_norm(struct, ord="fro")
 
     struct += 1 / K / sqrt(K - 1)
     struct.diagonal().sub_(1 / sqrt(K - 1))
 
-    return la.matrix_norm(struct).item()
+    return la.matrix_norm(struct, ord="fro").item()
 
 
 def simplex_etf_error(M: Tensor, m_G: Tensor = 0) -> float:

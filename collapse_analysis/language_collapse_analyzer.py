@@ -9,6 +9,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Subset
 
 from collapse_analysis.nc_paper_metrics import (
+    mean_norms,
     self_duality_error,
     similarities,
     simplex_etf_error,
@@ -638,65 +639,3 @@ class LanguageNeuralCollapseAnalyzer(BaseNeuralCollapseAnalyzer):
             "nc4_hits": hits,
             "nc4_misses": total - hits,
         }
-
-
-    def compute_collapse(self):
-        pass
-
-        # if REQ_MEANS:
-        #     M, mG = nc_stats.means_accum.compute(indices)
-        #
-        # if args.inv_snr and missing("cdnv_var", iden):  # NC1
-        #     N_vars, N_means = nc_stats.N_seqs_vars, nc_stats.N_seqs_means
-        #     if N_vars < N_means:
-        #         print(f"W: vars for {iden} incomplete ({N_vars} < {N_means}); skipping")
-        #     elif N_vars > N_means:
-        #         print(f"E: too many vars ({N_vars} > {N_means})! skipping")
-        #     else:
-        #         V = nc_stats.vars_accum.compute(indices)[0]
-        #         update_df(df, "cdnv", variability_cdnv(V, M, 2, args.tile_size), iden)
-        #         del V
-        #
-        # if args.norms and missing("norms_var", iden):  # NC2 equinorm
-        #     norms = mean_norms(M, mG)
-        #     save_metrics(df, norms, "norms", iden)
-        #     del norms
-        # if args.norms and missing("norms_log_var", iden):  # NC2 equinorm (log)
-        #     norms = mean_norms(M, mG, [pt.log])
-        #     save_metrics(df, norms, "norms_log", iden)
-        #     del norms
-        #
-        # if args.interfere and missing("interfere_var", iden):  # NC2 simplex ETF
-        #     interference = interference_grid(M, mG)
-        #     update_df(df, "etf_error", simplex_etf_error(M, mG), iden)
-        #     save_metrics(df, interference, "interfere", iden, True)
-        #     del interference
-        #
-        # if args.kernel and missing(f"{args.kernel}_kern_var", iden):  # GNC2
-        #     kernel = riesz_kernel if "riesz" in args.kernel else log_kernel
-        #     dists = kernel_grid(M, mG, kernel, args.tile_size)
-        #     save_metrics(df, dists, f"{args.kernel}_kern", iden, True)
-        #     del dists
-        #
-        # if args.duality and missing("dual_error", iden):  # NC3 duality
-        #     W = get_classifier_weights(f"TinyStories-{iden}", args)
-        #     if W is None:
-        #         print(f"WARN: failed to load weights for {iden}.")
-        #     else:
-        #         W = W if indices is None else W[indices]
-        #         dual_error = self_duality_error(W, M.to(W.dtype), mG.to(W.dtype))
-        #         update_df(df, "dual_error", dual_error, iden)
-        #         save_metrics(df, similarities(W, M, mG), "simdot", iden)
-        #         save_metrics(df, similarities(W, M, mG, True), "simcos", iden)
-        #         save_metrics(df, distance_norms(W, M, mG), "dists", iden)
-        #     del W
-        #
-        # if args.decisions and missing("hits", iden):  # NC4 agreement
-        #     hits = nc_stats.decs_accum.totals[indices]
-        #     misses = nc_stats.decs_accum.ns_samples[indices] - hits
-        #     update_df(df, "hits", hits.sum(), iden)
-        #     update_df(df, "misses", misses.sum(), iden)
-        #
-        # del nc_stats
-        # df.to_csv(f"{args.output_file}.csv")
-        #

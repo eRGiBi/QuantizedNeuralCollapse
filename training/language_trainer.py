@@ -51,7 +51,18 @@ class LanguageTrainer(BaseModelTrainer):
         if attention_mask is not None:
             attention_mask = attention_mask.to(self.device)
 
-        logits = self.model(x)  # (B, T, vocab_size) — single forward pass
+        # NC regularizers need penultimate features; only single-target
+        # (next-char) batches use them, via the last-position hidden state.
+        use_nc_regularizers = single_target and any(
+            float(self.config.get(weight, 0.0)) > 0
+            for weight in ("nc_etf_weight", "nc_within_weight", "nc_dual_weight")
+        )
+        collapse_features = None
+        if use_nc_regularizers and hasattr(self.model, "forward_with_features"):
+            logits, features = self.model.forward_with_features(x)
+            collapse_features = features[:, -1, :] if features.ndim == 3 else features
+        else:
+            logits = self.model(x)  # (B, T, vocab_size) — single forward pass
 
         # Pack extra info into a dict so BaseModelTrainer doesn't need changes.
         return logits, {
@@ -59,7 +70,53 @@ class LanguageTrainer(BaseModelTrainer):
             "attention_mask": attention_mask,
             "labels_already_shifted": labels_already_shifted,
             "single_target": single_target,
+            "collapse_features": collapse_features,
         }
+
+    def _collapse_regularization_loss(self, features, labels):
+        """ETF / within-class / self-duality penalties on last-position features.
+
+        Expects class-balanced batches (the dataset loader installs a balanced
+        sampler whenever any NC weight is positive), so every class present
+        has at least ``nc_samples_per_class`` examples.
+        """
+        weights = {
+            name: float(self.config.get(name, 0.0))
+            for name in ("nc_etf_weight", "nc_within_weight", "nc_dual_weight")
+        }
+        if not any(weights.values()):
+            return features.new_zeros(())
+
+        classes, inverse = torch.unique(labels, return_inverse=True)
+        num_classes = classes.numel()
+        if num_classes < 2:
+            return features.new_zeros(())
+
+        counts = torch.bincount(inverse, minlength=num_classes).to(features.dtype)
+        means = torch.zeros(
+            num_classes, features.shape[1], device=features.device, dtype=features.dtype
+        )
+        means.index_add_(0, inverse, features)
+        means = means / counts.unsqueeze(1)
+        centered = means - means.mean(dim=0, keepdim=True)
+
+        total = features.new_zeros(())
+        if weights["nc_within_weight"] > 0:
+            within = (features - means[inverse]).pow(2).sum(dim=1).mean()
+            between = centered.pow(2).sum(dim=1).mean()
+            total = total + weights["nc_within_weight"] * within / (between + 1e-8)
+        if weights["nc_etf_weight"] > 0:
+            normalized = F.normalize(centered, dim=1)
+            gram = normalized @ normalized.T
+            off_diagonal = gram[~torch.eye(num_classes, dtype=torch.bool, device=gram.device)]
+            ideal = torch.full_like(off_diagonal, -1.0 / (num_classes - 1))
+            total = total + weights["nc_etf_weight"] * F.mse_loss(off_diagonal, ideal)
+        if weights["nc_dual_weight"] > 0 and hasattr(self.model, "lm_head"):
+            classifier = F.normalize(self.model.lm_head.weight[classes].float(), dim=1)
+            total = total + weights["nc_dual_weight"] * F.mse_loss(
+                classifier, F.normalize(centered, dim=1)
+            )
+        return total
 
     def _compute_loss_and_accuracy(self, logits, labels, criterion):
         """Next-token prediction loss and accuracy.
@@ -90,10 +147,10 @@ class LanguageTrainer(BaseModelTrainer):
         if single_target:
             target_logits = logits[:, -1, :] if logits.ndim == 3 else logits
             loss = criterion(target_logits, labels)
-            if self.model.training:
-                loss = loss #+ self._collapse_regularization_loss(
-                   # collapse_features, labels
-               # )
+            if self.model.training and collapse_features is not None:
+                loss = loss + self._collapse_regularization_loss(
+                    collapse_features, labels
+                )
             predicted = target_logits.argmax(dim=1)
             correct = predicted.eq(labels).sum().item()
             return loss, correct, labels.numel()

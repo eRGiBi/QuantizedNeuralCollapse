@@ -153,6 +153,7 @@ class ModelConstructor:
                         n_embd=config["n_embd"],
                         n_layer=config["n_layer"],
                         n_head=config["n_head"],
+                        block_size=config.get("block_size", 256),
                     ).to(config["device"])
 
                 case 'tinyllama3':

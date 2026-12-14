@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 
@@ -47,6 +49,13 @@ class SimpleGPT(nn.Module):
 
         self.apply(self._init_weights)
 
+        # GPT-2 style residual scaling: projections writing into the residual
+        # stream start smaller so deep stacks stay stable early in training.
+        residual_std = 0.02 / math.sqrt(2 * n_layer)
+        for layer in self.h:
+            nn.init.normal_(layer.self_attn.out_proj.weight, mean=0.0, std=residual_std)
+            nn.init.normal_(layer.linear2.weight, mean=0.0, std=residual_std)
+
     # def _init_weights(self, module):
     #     if isinstance(module, nn.Linear):
     #         # torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
@@ -73,23 +82,12 @@ class SimpleGPT(nn.Module):
         pos = torch.arange(0, t, device=device).unsqueeze(0)
         x = self.wte(idx) + self.wpe(pos)
 
-        seq_len = x.size(1)
-            # causal_mask = nn.Transformer.generate_square_subsequent_mask(
-            #     seq_len, device=x.device
-            # )
-
-        if not hasattr(self, "_causal_mask") or self._causal_mask.size(0) != t:
-            self._causal_mask = nn.Transformer.generate_square_subsequent_mask(
-                t, device=device
-            )
-
+        # Explicit causal mask (this PyTorch version requires attn_mask when
+        # routing through TransformerEncoderLayer); generated per forward so
+        # it always matches the input device/length.
+        mask = nn.Transformer.generate_square_subsequent_mask(t, device=device)
         for block in self.h:
-            x = block(
-                x,
-                # src_mask=causal_mask,
-                src_mask=self._causal_mask,
-                is_causal=True
-            )
+            x = block(x, src_mask=mask)
 
         x = self.ln_f(x)
         logits = self.lm_head(x)
